@@ -1,0 +1,71 @@
+name: mirror-release-asset
+
+# 为什么有这个 workflow：
+#   本机代理在 TLS 握手阶段拒绝 uploads.github.com（走代理握手被拒、直连被重置），
+#   但 api.github.com 正常 —— 所以 release 建得出来、附件传不上去。
+#   本 workflow 让 GitHub 自己的服务器从 Gitee 拉包再挂到 release 上，
+#   全程不经过本机上传通道。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "release tag（例 v1.19）"
+        required: true
+      url:
+        description: "来源直链（例 https://gitee.com/.../releases/download/v1.19/app-1.19.apk）"
+        required: true
+      asset:
+        description: "附件名（例 app-1.19.apk）"
+        required: true
+      sha256:
+        description: "期望 sha256（留空则跳过校验）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 下载来源包
+        run: |
+          set -euo pipefail
+          curl -fL --retry 5 --retry-delay 3 --connect-timeout 30 \
+               -o "${{ inputs.asset }}" "${{ inputs.url }}"
+          ls -l "${{ inputs.asset }}"
+          echo "--- 实测 sha256 ---"
+          sha256sum "${{ inputs.asset }}"
+
+      - name: 校验 sha256
+        if: ${{ inputs.sha256 != '' }}
+        run: |
+          set -euo pipefail
+          got="$(sha256sum "${{ inputs.asset }}" | awk '{print $1}')"
+          want="${{ inputs.sha256 }}"
+          echo "got =$got"
+          echo "want=$want"
+          if [ "$got" != "$want" ]; then
+            echo "::error::sha256 不一致，终止上传"
+            exit 1
+          fi
+          echo "sha256 一致"
+
+      - name: 上传到 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${{ inputs.tag }}" "${{ inputs.asset }}" \
+            --clobber --repo "${{ github.repository }}"
+
+      - name: 回读确认
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" \
+            --json tagName,assets \
+            --jq '.tagName, (.assets[] | "  \(.name)  size=\(.size)")'
